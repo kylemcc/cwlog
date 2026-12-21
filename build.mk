@@ -45,7 +45,7 @@ build-release: *.go ## Builds release binaries
 	CGO_ENABLED=$(CGO_ENABLED) gox \
 		-os="darwin freebsd linux solaris windows" \
 		-arch="amd64 arm arm64 386" \
-		-osarch="!darwin/arm !darwin/arm64" \
+		-osarch="!darwin/386 !darwin/arm !darwin/arm64" \
 		-output="$(BUILDDIR)/$(NAME)-{{.OS}}-{{.Arch}}" \
 		-tags "$(BUILDTAGS),netgo,osusergo,static_build" \
 		$(GO_LDFLAGS_STATIC)
@@ -86,7 +86,7 @@ fmt: ## Makes sure go source files are formatted in the canonical format
 	fi
 
 .PHONY: lint
-lint: ## Makes sure `golint` 
+lint: ## Makes sure `golint`
 	@echo "+ $@"
 	@if [[ ! -z "$(shell golint ./... |  grep -v vendor | tee /dev/stderr)" ]]; then \
 		exit 1; \
@@ -119,7 +119,7 @@ test: ## Runs `go test` and makes sure the tests pass
 	@$(GO) test -v -tags "$(BUILDTAGS) cgo" $(shell $(GO) list ./... | grep -v vendor)
 
 .PHONY: check
-check: test fmt lint staticcheck vet ## Runs test, fmt, lint, staticcheck, and vet
+check: test fmt lint staticcheck vet gosec ## Runs test, fmt, lint, staticcheck, and vet
 
 .PHONY: install
 install:

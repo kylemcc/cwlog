@@ -10,10 +10,7 @@ cwlog -  A tee(1)-like command for piping output to CloudWatch Logs.
 
 This program will read line-oriented data from standard input and send
 log events to CloudWatch Logs. If the specified log group and/or log stream
-do not exist, cwlog will attempt to create them. CloudWatch Logs also
-requires a sequence token for existing streams that already contain log
-events. If an existing stream is specified, cwlog will automatically
-retrieve the next sequence token.
+do not exist, cwlog will attempt to create them.
 
 The execution of this program is optimized for the scenario where it is
 invoked with an existing-but-empty log stream. It first attempts to write to
@@ -51,4 +48,4 @@ $ some-command | cwlog
 $ { command-1; command-2; command-3 } | cwlog
 ```
 
-[1]: https://docs.aws.amazon.com/sdk-for-go/api/aws/session/#hdr-Credential_and_config_loading_order
+[1]: https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-gosdk.html

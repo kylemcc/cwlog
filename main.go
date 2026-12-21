@@ -20,8 +20,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/cloudwatchlogs"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/genuinetools/pkg/cli"
 	"github.com/kylemcc/cwlog/version"
 	"github.com/kylemcc/cwlog/writer"
@@ -43,10 +43,7 @@ func main() {
 
 This program will read line-oriented data from standard input and send
 log events to CloudWatch Logs. If the specified log group and/or log stream
-do not exist, cwlog will attempt to create them. CloudWatch Logs also
-requires a sequence token for existing streams that already contain log
-events. If an existing stream is specified, cwlog will automatically
-retrieve the next sequence token.
+do not exist, cwlog will attempt to create them.
 
 The execution of this program is optimized for the scenario where it is
 invoked with an existing-but-empty log stream. It first attempts to write to
@@ -70,7 +67,7 @@ if it receives an error.`
 	}
 
 	p.Action = func(ctx context.Context, args []string) error {
-		if err := run(logGroup, logStream, getSource(tee)); err != nil {
+		if err := run(ctx, logGroup, logStream, getSource(tee)); err != nil {
 			return fmt.Errorf("error: failed to write logs: %v", err)
 		}
 		return nil
@@ -79,12 +76,16 @@ if it receives an error.`
 	p.Run()
 }
 
-func run(logGroup, logStream string, src io.Reader) error {
-	sess := session.Must(session.NewSession())
-	client := cloudwatchlogs.New(sess)
+func run(ctx context.Context, logGroup, logStream string, src io.Reader) error {
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("error loading AWS config: %w", err)
+	}
+
+	client := cloudwatchlogs.NewFromConfig(cfg)
 	w := writer.New(logGroup, logStream, client)
 
-	_, err := io.Copy(w, src)
+	_, err = io.Copy(w, src)
 	if err != nil {
 		return fmt.Errorf("error writing logs: %w", err)
 	}

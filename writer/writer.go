@@ -3,14 +3,15 @@ package writer
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/service/cloudwatchlogs"
-	"github.com/aws/aws-sdk-go/service/cloudwatchlogs/cloudwatchlogsiface"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 )
 
 const (
@@ -42,8 +43,13 @@ var now = func() int64 {
 	return time.Now().UnixNano() / 1000000
 }
 
-// Client is a CloudWatch Logs client
-type Client cloudwatchlogsiface.CloudWatchLogsAPI
+// Client is the subset of the CloudWatch Logs API used by LogWriter. It is
+// implemented by *cloudwatchlogs.Client
+type Client interface {
+	PutLogEvents(context.Context, *cloudwatchlogs.PutLogEventsInput, ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.PutLogEventsOutput, error)
+	CreateLogStream(context.Context, *cloudwatchlogs.CreateLogStreamInput, ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.CreateLogStreamOutput, error)
+	CreateLogGroup(context.Context, *cloudwatchlogs.CreateLogGroupInput, ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.CreateLogGroupOutput, error)
+}
 
 // LogWriter provides an io.Writer interface to CloudWatch Logs
 //
@@ -59,7 +65,7 @@ type LogWriter struct {
 	logStream string
 
 	// buf holds pending log events that have not yet been written to CloudWatch Logs
-	buf []*cloudwatchlogs.InputLogEvent
+	buf []types.InputLogEvent
 
 	bufSize int
 
@@ -85,12 +91,7 @@ type LogWriter struct {
 	pw *io.PipeWriter
 	pr *io.PipeReader
 
-	// sequenceToken is token returned by cloudwatch logs after a PutLogEvents request. This
-	// token is required on all calls to PutLogEvents except the first call to a newly created
-	// log stream.
-	sequenceToken string
-
-	logsClient cloudwatchlogsiface.CloudWatchLogsAPI
+	logsClient Client
 }
 
 // New constructs and returns a new LogWriter
@@ -155,16 +156,10 @@ func (w *LogWriter) Flush() error {
 	}
 
 	err := retry(func() error {
-		if w.sequenceToken != "" {
-			input.SetSequenceToken(w.sequenceToken)
-		}
-
-		resp, err := w.logsClient.PutLogEvents(input)
-		if err != nil {
+		if _, err := w.logsClient.PutLogEvents(context.Background(), input); err != nil {
 			return w.handleError(err)
 		}
 
-		w.sequenceToken = *resp.NextSequenceToken
 		return nil
 	})
 
@@ -173,78 +168,63 @@ func (w *LogWriter) Flush() error {
 }
 
 func (w *LogWriter) handleError(err error) error {
-	if aerr, ok := err.(awserr.Error); ok {
-		switch aerr.Code() {
-		case cloudwatchlogs.ErrCodeDataAlreadyAcceptedException:
-			// data was already accepted
-			if e, ok := err.(*cloudwatchlogs.DataAlreadyAcceptedException); ok {
-				w.sequenceToken = *e.ExpectedSequenceToken
-			}
-			return nil
-		case cloudwatchlogs.ErrCodeInvalidSequenceTokenException:
-			if e, ok := err.(*cloudwatchlogs.InvalidSequenceTokenException); ok {
-				w.sequenceToken = *e.ExpectedSequenceToken
-			}
-			return errIgnore
-		case cloudwatchlogs.ErrCodeResourceNotFoundException:
-			if err := w.createLogStream(); err != nil {
-				return noRetry(err)
-			}
-			return errIgnore
+	var notFound *types.ResourceNotFoundException
+	if errors.As(err, &notFound) {
+		// errIgnore means the log group was just created, and the log stream
+		// still needs to be. That will happen on the next attempt
+		if err := w.createLogStream(); err != nil && err != errIgnore {
+			return noRetry(err)
 		}
+		return errIgnore
 	}
 	return err
 }
 
 func (w *LogWriter) createLogStream() error {
-	lsInput := cloudwatchlogs.CreateLogStreamInput{
+	_, err := w.logsClient.CreateLogStream(context.Background(), &cloudwatchlogs.CreateLogStreamInput{
 		LogGroupName:  &w.logGroup,
 		LogStreamName: &w.logStream,
-	}
+	})
 
-	_, err := w.logsClient.CreateLogStream(&lsInput)
-	if err != nil {
-		if ae, ok := err.(awserr.Error); ok {
-			switch ae.Code() {
-			case cloudwatchlogs.ErrCodeResourceAlreadyExistsException:
-				// Resource already created is ok
-			case cloudwatchlogs.ErrCodeResourceNotFoundException:
-				if err := w.createLogGroup(); err != nil {
-					return err
-				}
-
-				// retry creating the log stream
-				return errIgnore
-			default:
-				return err
-			}
+	var (
+		exists   *types.ResourceAlreadyExistsException
+		notFound *types.ResourceNotFoundException
+	)
+	switch {
+	case errors.As(err, &exists):
+		// Resource already created is ok
+		return nil
+	case errors.As(err, &notFound):
+		if err := w.createLogGroup(); err != nil {
+			return err
 		}
+
+		// retry creating the log stream
+		return errIgnore
 	}
 
-	return nil
+	return err
 }
 
 func (w *LogWriter) createLogGroup() error {
-	lgInput := cloudwatchlogs.CreateLogGroupInput{
+	_, err := w.logsClient.CreateLogGroup(context.Background(), &cloudwatchlogs.CreateLogGroupInput{
 		LogGroupName: &w.logGroup,
+	})
+
+	// Resource already created is ok. Otherwise, return the error
+	var exists *types.ResourceAlreadyExistsException
+	if errors.As(err, &exists) {
+		return nil
 	}
 
-	_, err := w.logsClient.CreateLogGroup(&lgInput)
-	if err != nil {
-		// Resource already created is ok. Otherwise, return the error
-		if ae, ok := err.(awserr.Error); !ok || ae.Code() != cloudwatchlogs.ErrCodeResourceAlreadyExistsException {
-			return err
-		}
-	}
-
-	return nil
+	return err
 }
 
-func (w *LogWriter) drainBuffer() []*cloudwatchlogs.InputLogEvent {
+func (w *LogWriter) drainBuffer() []types.InputLogEvent {
 	var (
 		size   int
 		cnt    int
-		events []*cloudwatchlogs.InputLogEvent
+		events []types.InputLogEvent
 	)
 
 	for _, e := range w.buf {
@@ -285,7 +265,7 @@ func (w *LogWriter) appendEvent(text string) {
 
 	w.Lock()
 	defer w.Unlock()
-	w.buf = append(w.buf, &cloudwatchlogs.InputLogEvent{
+	w.buf = append(w.buf, types.InputLogEvent{
 		Message:   &text,
 		Timestamp: aws.Int64(now()),
 	})
@@ -318,5 +298,6 @@ func (w *LogWriter) flushAll() error {
 		}
 	}
 
-	return nil
+	// a periodic flush may have failed after draining the buffer
+	return w.flushErr
 }
